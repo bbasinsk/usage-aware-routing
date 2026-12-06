@@ -1,0 +1,135 @@
+[
+  {
+    "provider": "codex",
+    "source": "oauth",
+    "rateWindowLabels": {
+      "secondary": "Weekly"
+    },
+    "resetCredits": {
+      "nextExpiresAt": "2026-12-12T22:31:22Z",
+      "available": 2
+    },
+    "usage": {
+      "primary": null,
+      "secondary": {
+        "windowMinutes": 10080,
+        "usedPercent": 84,
+        "resetsAt": "2026-12-10T07:27:38Z",
+        "resetDescription": "Dec 9 at 11:27 PM"
+      },
+      "tertiary": null,
+      "extraRateWindows": null,
+      "updatedAt": "2026-12-06T20:17:43Z",
+      "details": null,
+      "dataConfidence": "exact"
+    }
+  },
+  {
+    "provider": "claude",
+    "source": "web",
+    "rateWindowLabels": {
+      "secondary": "Weekly"
+    },
+    "resetCredits": null,
+    "usage": {
+      "primary": null,
+      "secondary": {
+        "resetDescription": "Dec 7 at 1:59PM",
+        "resetsAt": "2026-12-07T21:59:59Z",
+        "windowMinutes": 10080,
+        "usedPercent": 34
+      },
+      "tertiary": null,
+      "extraRateWindows": [
+        {
+          "title": "Fable only",
+          "window": {
+            "windowMinutes": 10080,
+            "resetsAt": "2026-12-07T21:59:59Z",
+            "usedPercent": 2
+          },
+          "id": "claude-weekly-scoped-fable"
+        }
+      ],
+      "updatedAt": "2026-12-06T20:17:42Z",
+      "details": [
+        {
+          "rows": [
+            {
+              "value": "3 available",
+              "secondaryValue": "Expires Mar 8 at 11:59 PM",
+              "label": "Limit Reset Credits"
+            }
+          ]
+        }
+      ],
+      "dataConfidence": null
+    }
+  },
+  {
+    "provider": "antigravity",
+    "source": "cli",
+    "rateWindowLabels": {
+      "primary": "Gemini Models"
+    },
+    "resetCredits": null,
+    "usage": {
+      "primary": {
+        "resetsAt": "2026-12-13T20:17:43Z",
+        "usedPercent": 0,
+        "windowMinutes": 10080
+      },
+      "secondary": null,
+      "tertiary": null,
+      "extraRateWindows": [
+        {
+          "window": {
+            "usedPercent": 0,
+            "resetsAt": "2026-12-13T20:17:43Z",
+            "windowMinutes": 10080
+          },
+          "id": "antigravity-quota-summary-gemini-weekly",
+          "title": "Gemini weekly"
+        }
+      ],
+      "updatedAt": "2026-12-06T20:17:43Z",
+      "details": null,
+      "dataConfidence": null
+    }
+  },
+  {
+    "provider": "grok",
+    "source": "Dia Default",
+    "rateWindowLabels": {
+      "primary": "Weekly"
+    },
+    "resetCredits": null,
+    "usage": {
+      "primary": {
+        "usedPercent": 0,
+        "resetsAt": "2026-12-10T04:52:36Z"
+      },
+      "secondary": null,
+      "tertiary": null,
+      "extraRateWindows": null,
+      "updatedAt": "2026-12-06T20:17:43Z",
+      "details": null,
+      "dataConfidence": null
+    }
+  },
+  {
+    "provider": "pi",
+    "source": "local",
+    "rateWindowLabels": null,
+    "resetCredits": null,
+    "usage": {
+      "primary": null,
+      "secondary": null,
+      "tertiary": null,
+      "extraRateWindows": null,
+      "updatedAt": "2026-12-06T20:17:43Z",
+      "details": null,
+      "dataConfidence": "estimated"
+    }
+  }
+]
