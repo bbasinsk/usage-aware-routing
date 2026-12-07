@@ -1,28 +1,30 @@
+import { currentSnapshot, readSnapshot, refreshSnapshot } from "../lib/codexbar.ts";
+import { type QuotaRoute, routeForOmpModel } from "../lib/routes.ts";
 import {
-  type AgentRoute,
   type AutocompleteItem,
-  type Exec,
-  type ResolvedModel,
   type RoutingSurface,
+  type UsageSnapshot,
   QUALITY_INSTRUCTION,
   ROUTING_HEADER,
-  buildAgentQuotaOrder,
   buildRoutingInstruction,
   completeQuotaStrategy,
+  describeStrategy,
+  parseStrategy,
   quotaStrategyViolation,
   readStrategy,
-  selectAgentRoutes,
-  sharedUsage,
+  snapshotProviders,
   writeStrategy,
 } from "../lib/usage-routing.ts";
 
 const OMP_SURFACE: RoutingSurface = {
-  sourceLine: age => `Automatic shared snapshot; provider usage refreshes when older than 30 minutes (age ${age}). Do not run or parse \`omp usage\` yourself.`,
-  scopeNote: "Scope: shared rows apply provider-wide; model/tier/group rows apply to matching models. Codex Chat and Spark are a narrow explicit exception because upstream omits that distinction from its default scope metadata. Missing limits are unknown; never invent them.",
-  routeSource: "The route order is resolved from current project/user/plugin/bundled agent definitions and their model selectors; never infer a stale allowlist.",
   guardsTargeted: true,
-  guidance: [],
+  guidance: [
+    "The route order is resolved from current project, user, plugin, and bundled agent definitions and their model selectors; never infer a stale allowlist.",
+  ],
 };
+
+type ResolvedModel = { provider: string; id: string };
+type AgentRoute = { name: string; modelSelectors: string[] };
 
 type BeforeAgentStartEvent = {
   systemPrompt: string[];
@@ -54,7 +56,6 @@ type StrategyCommandContext = {
 
 type PiApi = {
   getActiveTools(): string[];
-  exec: Exec;
   logger?: { warn(message: string, details?: Record<string, unknown>): void };
   on(
     event: "before_agent_start",
@@ -104,96 +105,104 @@ async function discoverAgentRoutes(cwd: string, logger: PiApi["logger"]): Promis
   }
 }
 
-async function configureStrategy(args: string, ctx: StrategyCommandContext, pi: PiApi): Promise<void> {
-  const parts = args.trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) {
-    const current = await readStrategy();
-    ctx.ui.notify(
-      current.mode === "targeted"
-        ? `Quota strategy: targeted (${current.provider})`
-        : `Quota strategy: ${current.mode}`,
-      "info",
-    );
-    return;
-  }
-
-  if ((parts[0] === "balanced" || parts[0] === "quality") && parts.length === 1) {
-    await writeStrategy({ version: 1, mode: parts[0], updatedAt: Date.now() });
-    ctx.ui.notify(`Quota strategy set to ${parts[0]}.`, "info");
-    return;
-  }
-
-  if (parts[0] === "targeted" && parts.length <= 2) {
-    const snapshot = await sharedUsage(pi.exec, pi.logger);
-    const providers = snapshot
-      ? [...new Set(snapshot.windows.map(window => window.provider))].sort()
+/** Picks routes for agents from their model selectors. Exported for tests. */
+export function selectAgentRoutes(
+  agents: unknown[],
+  disabledAgents: readonly string[],
+  isReadOnlyAgent: (agent: unknown) => boolean,
+): AgentRoute[] {
+  const routes: AgentRoute[] = [];
+  for (const value of agents) {
+    if (!value || typeof value !== "object" || isReadOnlyAgent(value)) continue;
+    const agent = value as Record<string, unknown>;
+    if (typeof agent.name !== "string" || disabledAgents.includes(agent.name)) continue;
+    const selectors = Array.isArray(agent.model)
+      ? agent.model.filter((selector): selector is string => typeof selector === "string")
       : [];
-    const requested = parts[1];
-    const provider = requested
-      ? providers.find(candidate => candidate.toLowerCase() === requested.toLowerCase())
-      : await ctx.ui.select("Target subscription provider", providers);
-    if (!provider) {
-      ctx.ui.notify(
-        providers.length
-          ? `Choose a provider: ${providers.join(", ")}`
-          : "No providers with usage data are available.",
-        "warning",
-      );
-      return;
-    }
-    await writeStrategy({ version: 1, mode: "targeted", provider, updatedAt: Date.now() });
-    const credits = snapshot?.resetCredits[provider] ?? 0;
-    ctx.ui.notify(
-      `Quota strategy set to targeted (${provider})${credits ? ` with ${credits} saved reset credit${credits === 1 ? "" : "s"}` : ""}.`,
-      "info",
-    );
+    routes.push({ name: agent.name, modelSelectors: selectors.length ? selectors : ["@task"] });
+  }
+  return routes;
+}
+
+/** Each agent's route: the first model selector that resolves, billed by that model's windows. */
+export function resolveAgentRoutes(
+  snapshot: UsageSnapshot,
+  agents: readonly AgentRoute[],
+  resolveModel: (spec: string) => ResolvedModel | undefined,
+): QuotaRoute[] {
+  return agents.flatMap(agent => {
+    const model = agent.modelSelectors.map(resolveModel).find((value): value is ResolvedModel => value !== undefined);
+    const route = model && routeForOmpModel(snapshot, agent.name, model);
+    return route ? [route] : [];
+  });
+}
+
+// OMP is long-lived, so a due refresh runs in this process without blocking the prompt.
+let backgroundRefresh: Promise<unknown> | undefined;
+
+function usage(logger: PiApi["logger"]): Promise<UsageSnapshot | undefined> {
+  return currentSnapshot(() => {
+    backgroundRefresh ??= refreshSnapshot()
+      .catch(error => logger?.warn("usage-aware routing: CodexBar refresh failed", { error: error instanceof Error ? error.message : String(error) }))
+      .finally(() => { backgroundRefresh = undefined; });
+  }, logger);
+}
+
+async function configureStrategy(args: string, ctx: StrategyCommandContext, pi: PiApi): Promise<void> {
+  if (!args.trim()) {
+    ctx.ui.notify(`Quota strategy: ${describeStrategy(await readStrategy())}`, "info");
     return;
   }
-
-  ctx.ui.notify("Usage: /quota-strategy balanced | quality | targeted [provider]", "warning");
+  const snapshot = await usage(pi.logger);
+  const providers = snapshotProviders(snapshot);
+  let request = args.trim();
+  if (request === "targeted") {
+    const provider = await ctx.ui.select("Target subscription provider", providers);
+    if (!provider) return;
+    request = `targeted ${provider}`;
+  }
+  const strategy = parseStrategy(request, providers);
+  if (typeof strategy === "string") {
+    ctx.ui.notify(strategy, "warning");
+    return;
+  }
+  await writeStrategy(strategy);
+  const credits = strategy.mode === "targeted" ? snapshot?.resetCredits[strategy.provider] ?? 0 : 0;
+  ctx.ui.notify(
+    `Quota strategy set to ${describeStrategy(strategy)}${credits ? ` with ${credits} saved reset credit${credits === 1 ? "" : "s"}` : ""}.`,
+    "info",
+  );
 }
 
 export default function usageAwareRouting(pi: PiApi) {
   pi.setLabel("Usage-aware subagent routing");
+  // Completion is synchronous, so it reads the snapshot the last prompt loaded.
+  let lastSnapshot: UsageSnapshot | undefined;
+  void readSnapshot().then(snapshot => { lastSnapshot ??= snapshot; });
   pi.registerCommand("quota-strategy", {
     description: "Show or change balanced/quality/targeted subagent quota routing",
-    getArgumentCompletions: argumentPrefix => completeQuotaStrategy(argumentPrefix),
+    getArgumentCompletions: argumentPrefix => completeQuotaStrategy(argumentPrefix, lastSnapshot),
     handler: (args, ctx) => configureStrategy(args, ctx, pi),
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (!pi.getActiveTools().includes("task")) return;
+    const others = event.systemPrompt.filter(part => !part.startsWith(ROUTING_HEADER));
     const strategy = await readStrategy();
-    if (strategy.mode === "quality") {
-      return {
-        systemPrompt: [...event.systemPrompt.filter(part => !part.startsWith(ROUTING_HEADER)), QUALITY_INSTRUCTION],
-      };
-    }
-    const snapshot = await sharedUsage(pi.exec, pi.logger);
-    if (!snapshot?.windows.length) return;
-    const now = Date.now();
-    const agents = await discoverAgentRoutes(ctx.cwd, pi.logger);
-    const routeOrder = buildAgentQuotaOrder(snapshot, agents, spec => ctx.models.resolve(spec), now, strategy);
-    return {
-      systemPrompt: [
-        ...event.systemPrompt.filter(part => !part.startsWith(ROUTING_HEADER)),
-        buildRoutingInstruction(snapshot, OMP_SURFACE, strategy, routeOrder, now),
-      ],
-    };
+    if (strategy.mode === "quality") return { systemPrompt: [...others, QUALITY_INSTRUCTION] };
+    const snapshot = await usage(pi.logger);
+    if (!snapshot) return;
+    lastSnapshot = snapshot;
+    const routes = resolveAgentRoutes(snapshot, await discoverAgentRoutes(ctx.cwd, pi.logger), spec => ctx.models.resolve(spec));
+    return { systemPrompt: [...others, buildRoutingInstruction(snapshot, OMP_SURFACE, strategy, routes)] };
   });
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "task") return;
     const strategy = await readStrategy();
     if (strategy.mode !== "targeted") return;
-    const snapshot = await sharedUsage(pi.exec, pi.logger);
-    if (!snapshot?.windows.length) return;
-    const agents = await discoverAgentRoutes(ctx.cwd, pi.logger);
-    const reason = quotaStrategyViolation(
-      snapshot,
-      agents,
-      spec => ctx.models.resolve(spec),
-      event.input,
-      strategy,
-    );
+    const snapshot = await usage(pi.logger);
+    if (!snapshot) return;
+    const routes = resolveAgentRoutes(snapshot, await discoverAgentRoutes(ctx.cwd, pi.logger), spec => ctx.models.resolve(spec));
+    const reason = quotaStrategyViolation(snapshot, routes, event.input, strategy);
     return reason ? { block: true, reason } : undefined;
   });
 }
