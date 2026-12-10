@@ -27,13 +27,20 @@ export type UsageWindow = {
   remainingFraction: number;
 };
 
+/** A provider's saved limit-reset credits. */
+export type ResetCredits = {
+  count: number;
+  /** When the soonest credit expires; undefined when CodexBar does not say. */
+  nextExpiresAt?: number;
+};
+
 export type UsageSnapshot = {
-  version: 6;
+  version: 7;
   /** When CodexBar measured these windows. */
   measuredAt: number;
   windows: UsageWindow[];
-  /** Saved limit-reset credits per provider. */
-  resetCredits: Record<string, number>;
+  /** Saved limit-reset credits per provider; a provider with none is absent. */
+  resetCredits: Record<string, ResetCredits>;
 };
 
 export type QuotaStrategy =
@@ -127,17 +134,45 @@ export function evaluateRoutes(routes: readonly QuotaRoute[], now: number): Rout
   });
 }
 
-function compareQuota(left: RouteQuota, right: RouteQuota, strategy: QuotaStrategy, resetCredits: Record<string, number>): number {
+function compareQuota(left: RouteQuota, right: RouteQuota, strategy: QuotaStrategy, resetCredits: Record<string, ResetCredits>): number {
   const targeted = (quota: RouteQuota) =>
     strategy.mode === "targeted"
     && quota.provider === strategy.provider
-    && (!quota.reserveReached || (resetCredits[strategy.provider] ?? 0) > 0);
+    && (!quota.reserveReached || resetCredits[strategy.provider] !== undefined);
   return Number(targeted(right)) - Number(targeted(left))
     || Number(left.reserveReached) - Number(right.reserveReached)
     || Number(left.paceUnknown) - Number(right.paceUnknown)
     || left.deficitFraction - right.deficitFraction
     || right.headroomFraction - left.headroomFraction
     || left.name.localeCompare(right.name);
+}
+
+/**
+ * Whether a provider's soonest saved reset is lost unless used now: it expires
+ * before the window after the provider's next scheduled reset ends, so waiting
+ * for that reset and using up the new window would outlast it. The provider's
+ * longest shared window sets the schedule. Unknown when CodexBar gives no
+ * expiry or no window schedule.
+ */
+export function resetIsUseItOrLoseIt(snapshot: UsageSnapshot, provider: string): boolean | undefined {
+  const expiresAt = snapshot.resetCredits[provider]?.nextExpiresAt;
+  const schedule = snapshot.windows
+    .filter(window => window.provider === provider && window.family === undefined
+      && window.resetsAt !== undefined && window.durationMs !== undefined)
+    .sort((left, right) => right.durationMs! - left.durationMs!)[0];
+  if (expiresAt === undefined || !schedule) return undefined;
+  return expiresAt < schedule.resetsAt! + schedule.durationMs!;
+}
+
+function resetCreditText(snapshot: UsageSnapshot, provider: string, credits: ResetCredits, now: number): string {
+  const saved = `${credits.count} saved`;
+  if (credits.nextExpiresAt === undefined) return `${saved}; expiry unknown, so treat it as not expiring`;
+  const expires = `the next expires in ${formatDuration(credits.nextExpiresAt - now)}`;
+  switch (resetIsUseItOrLoseIt(snapshot, provider)) {
+    case true: return `${saved}; ${expires}, before the window after the next reset ends: use it or lose it, so spend ${provider} freely`;
+    case false: return `${saved}; ${expires}, after the window after the next reset ends: it can wait`;
+    case undefined: return `${saved}; ${expires}; the reset schedule is unknown, so treat it as not expiring`;
+  }
 }
 
 export type RankedRoute = RouteQuota & { names: string[] };
@@ -204,9 +239,7 @@ CodexBar has not returned usage for ${age}, so current quota is unknown. Do not 
     return `- ${window.provider} ${window.label}: ${percent(window.remainingFraction)} left; resets in ${formatDuration(pace.timeRemainingMs)}; ${paceText(window, now)}${reserve}`;
   });
   const resetCredits = Object.entries(snapshot.resetCredits)
-    .filter(([, count]) => count > 0)
-    .map(([provider, count]) => `${provider}=${count}`)
-    .join(", ");
+    .map(([provider, credits]) => `- ${provider}: ${resetCreditText(snapshot, provider, credits, now)}`);
   const routeOrder = routeOrderLine(rankRoutes(snapshot, routes, now, strategy), strategy);
   const strategyPolicy = strategy.mode === "balanced"
     ? "Balanced strategy: weigh task suitability and quota pressure together. Prefer healthier quota routes for routine or well-specified work when expected results are comparable. Prefer the stronger-fitting model when its capabilities are likely to materially improve correctness, judgment, or completeness, or reduce rework. Do not downgrade solely because another route has a lower deficit or appears earlier in the route order. Likewise, do not choose a stronger model without a task-specific benefit. Treat quota pressure as a reason to conserve capacity, not an automatic veto. Handle exhaustion and reserve restrictions separately."
@@ -217,7 +250,7 @@ CodexBar has not returned usage for ${age}, so current quota is unknown. Do not 
     `CodexBar measured this usage ${age} ago and refreshes it automatically. Do not query CodexBar yourself.`,
     `Active strategy: ${describeStrategy(strategy)}.`,
     ...rows,
-    ...(resetCredits ? [`Saved reset credits: ${resetCredits}.`] : []),
+    ...(resetCredits.length ? ["Saved reset credits:", ...resetCredits] : []),
     ...(routeOrder ? [routeOrder] : []),
     strategyPolicy,
     ...surface.guidance,
@@ -259,7 +292,7 @@ export function quotaStrategyViolation(
   const candidates = evaluateRoutes(routes, now);
   const context = typeof input.context === "string" ? input.context : "";
   const rawTasks = Array.isArray(input.tasks) ? input.tasks : [input];
-  const credits = snapshot.resetCredits[strategy.provider] ?? 0;
+  const credits = snapshot.resetCredits[strategy.provider]?.count ?? 0;
 
   for (const rawTask of rawTasks) {
     if (!rawTask || typeof rawTask !== "object" || Array.isArray(rawTask)) continue;
@@ -347,7 +380,7 @@ export function completeQuotaStrategy(argumentPrefix: string, snapshot: UsageSna
   const matches = snapshotProviders(snapshot)
     .filter(provider => provider.toLowerCase().startsWith(prefix))
     .map(provider => {
-      const credits = snapshot.resetCredits[provider] ?? 0;
+      const credits = snapshot.resetCredits[provider]?.count ?? 0;
       return {
         value: `targeted ${provider}`,
         label: provider,

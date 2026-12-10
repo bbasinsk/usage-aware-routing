@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeCodexBar } from "../lib/codexbar.ts";
+import { normalizeCodexBar, parseExpiry } from "../lib/codexbar.ts";
 import { familyRoutes } from "../lib/routes.ts";
 import {
   type QuotaStrategy,
@@ -15,6 +15,7 @@ import {
   parseStrategy,
   quotaStrategyViolation,
   rankRoutes,
+  resetIsUseItOrLoseIt,
 } from "../lib/usage-routing.ts";
 import { resolveAgentRoutes, selectAgentRoutes } from "../extensions/usage-aware-routing.ts";
 
@@ -38,7 +39,11 @@ describe("CodexBar snapshot", () => {
       ["antigravity:primary", "Gemini Models", "gemini", 1],
       ["grok:primary", "Weekly", undefined, 1],
     ]);
-    expect(snapshot.resetCredits).toEqual({ codex: 2, claude: 3 });
+    expect(snapshot.resetCredits).toEqual({
+      codex: { count: 2, nextExpiresAt: Date.parse("2026-12-12T22:31:22Z") },
+      // Claude prints its expiry in local time without a year; March is after the December measurement.
+      claude: { count: 3, nextExpiresAt: new Date(2027, 2, 8, 23, 59).getTime() },
+    });
     expect(JSON.stringify(snapshot)).not.toMatch(/@|email|account/i);
   });
 
@@ -61,7 +66,9 @@ describe("routing context", () => {
     expect(context).toContain("CodexBar measured this usage 2m ago");
     expect(context).toContain("- claude Weekly: 66.0% left; resets in 1d1h;");
     expect(context).toContain("- codex Weekly: 16.0% left;");
-    expect(context).toContain("Saved reset credits: codex=2, claude=3.");
+    expect(context).toContain("- codex: 2 saved; the next expires in 6d2h, before the window after the next reset ends: use it or lose it, so spend codex freely");
+    expect(context).toContain("- claude: 3 saved; the next expires in ");
+    expect(context).toContain("after the window after the next reset ends: it can wait");
     const order = context.split("\n").find(line => line.startsWith("Route order"))!;
     expect(order.indexOf("claude: opus, sonnet, haiku [")).toBeLessThan(order.indexOf("codex: gpt ["));
     expect(order).toContain("codex: gpt [");
@@ -88,6 +95,48 @@ describe("routing context", () => {
   test("a targeted provider ranks first even at a deficit", () => {
     const targeted: QuotaStrategy = { version: 1, mode: "targeted", provider: "codex", updatedAt: 1 };
     expect(rankRoutes(snapshot, familyRoutes(snapshot), NOW, targeted)[0]!.names).toEqual(["codex: gpt"]);
+  });
+});
+
+describe("saved reset expiry", () => {
+  const measured = new Date(2026, 11, 10, 12, 24).getTime();
+
+  test("reads Claude's display text, narrow space and all", () => {
+    expect(parseExpiry("Expires Dec 15 at 8:59\u202fPM", measured)).toBe(new Date(2026, 11, 15, 20, 59).getTime());
+    expect(parseExpiry("Expires Jan 2 at 12:05 AM", measured)).toBe(new Date(2027, 0, 2, 0, 5).getTime());
+    expect(parseExpiry("Expires soon", measured)).toBeUndefined();
+  });
+
+  // The 2026-12-10 case: Claude's credits outlast its Dec 14 reset by a day, which is
+  // too short to use up a new week, while Codex's outlast the week after Dec 16.
+  const week = 7 * 24 * 60 * MINUTE;
+  const dated: UsageSnapshot = {
+    version: 7,
+    measuredAt: measured,
+    windows: [
+      { provider: "claude", id: "claude:secondary", label: "Weekly", durationMs: week, resetsAt: Date.parse("2026-12-14T22:00:00Z"), remainingFraction: 0.39 },
+      { provider: "claude", id: "claude:fable", label: "Fable only", family: "fable", durationMs: week, resetsAt: Date.parse("2026-12-30T00:00:00Z"), remainingFraction: 0.86 },
+      { provider: "codex", id: "codex:secondary", label: "Weekly", durationMs: week, resetsAt: Date.parse("2026-12-16T23:10:53Z"), remainingFraction: 0.6 },
+    ],
+    resetCredits: {
+      claude: { count: 4, nextExpiresAt: parseExpiry("Expires Dec 15 at 8:59 PM", measured) },
+      codex: { count: 1, nextExpiresAt: Date.parse("2026-12-26T06:04:51Z") },
+      grok: { count: 1 },
+    },
+  };
+
+  test("a credit that expires within the window after the next reset is use it or lose it", () => {
+    expect(resetIsUseItOrLoseIt(dated, "claude")).toBe(true);
+    expect(resetIsUseItOrLoseIt(dated, "codex")).toBe(false);
+    expect(resetIsUseItOrLoseIt(dated, "grok")).toBeUndefined();
+  });
+
+  test("the context says which credits to spend", () => {
+    const context = buildRoutingInstruction(dated, surface, balanced, familyRoutes(dated), measured);
+    expect(context).toContain("- claude: 4 saved; the next expires in 5d8h, before the window after the next reset ends: use it or lose it, so spend claude freely");
+    expect(context).toContain("- codex: 1 saved; the next expires in ");
+    expect(context).toContain("it can wait");
+    expect(context).toContain("- grok: 1 saved; expiry unknown, so treat it as not expiring");
   });
 });
 

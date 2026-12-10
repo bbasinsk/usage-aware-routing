@@ -28,6 +28,7 @@ CodexBarCLI usage --json ──▶ ~/.cache/usage-aware-routing/usage.json ─�
 - If CodexBar fails, the hook reports the error on stderr and the session continues.
 
 The context lists each window, its pace, saved reset credits, and a route order.
+For each provider with saved reset credits, it says when the next one expires and whether it is "use it or lose it": it expires before the window after the provider's next scheduled reset ends, so it is lost unless used now. CodexBar gives Codex expiry as a timestamp and Claude expiry as display text ("Expires Mar 8 at 11:59 PM", local time, no year). A credit with no readable expiry is reported as not expiring.
 Pace compares remaining quota with the fraction of the window still remaining.
 
 ## Routes

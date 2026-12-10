@@ -167,7 +167,7 @@ async function configureStrategy(args: string, ctx: StrategyCommandContext, pi: 
     return;
   }
   await writeStrategy(strategy);
-  const credits = strategy.mode === "targeted" ? snapshot?.resetCredits[strategy.provider] ?? 0 : 0;
+  const credits = strategy.mode === "targeted" ? snapshot?.resetCredits[strategy.provider]?.count ?? 0 : 0;
   ctx.ui.notify(
     `Quota strategy set to ${describeStrategy(strategy)}${credits ? ` with ${credits} saved reset credit${credits === 1 ? "" : "s"}` : ""}.`,
     "info",

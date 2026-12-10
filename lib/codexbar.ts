@@ -8,6 +8,7 @@ import {
   REFRESH_MS,
   SNAPSHOT_PATH,
   STALE_MS,
+  type ResetCredits,
   type UsageSnapshot,
   type UsageWindow,
   writeJsonAtomically,
@@ -59,16 +60,38 @@ function sameMeter(left: UsageWindow, right: UsageWindow): boolean {
     && left.durationMs === right.durationMs;
 }
 
-/** Saved limit resets: a structured count, or a "Limit Reset Credits" detail row such as "3 available". */
-function resetCreditsOf(entry: Record<string, unknown>, usage: Record<string, unknown>): number | undefined {
-  const structured = finite(record(entry.resetCredits)?.available);
-  if (structured !== undefined) return Math.floor(structured);
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/**
+ * Reads a detail-row expiry such as "Expires Mar 8 at 11:59 PM". CodexBar
+ * prints it in local time without a year: the year is the one that puts it
+ * after the measurement.
+ */
+export function parseExpiry(text: string, measuredAt: number): number | undefined {
+  const match = /^Expires\s+([a-z]{3})\s+(\d{1,2})\s+at\s+(\d{1,2}):(\d\d)\s*([ap]m)$/i.exec(text.trim());
+  const month = match ? MONTHS.indexOf(match[1]!.toLowerCase()) : -1;
+  if (!match || month < 0) return undefined;
+  const hour = Number(match[3]) % 12 + (match[5]!.toLowerCase() === "pm" ? 12 : 0);
+  const at = (year: number) => new Date(year, month, Number(match[2]), hour, Number(match[4])).getTime();
+  const year = new Date(measuredAt).getFullYear();
+  return at(year) >= measuredAt - 24 * 60 * 60 * 1000 ? at(year) : at(year + 1);
+}
+
+/** Saved limit resets: structured fields, or a "Limit Reset Credits" detail row such as "3 available". */
+function resetCreditsOf(entry: Record<string, unknown>, usage: Record<string, unknown>, measuredAt: number): ResetCredits | undefined {
+  const structured = record(entry.resetCredits);
+  const available = finite(structured?.available);
+  if (available !== undefined) {
+    return available >= 1 ? { count: Math.floor(available), nextExpiresAt: timestamp(structured!.nextExpiresAt) } : undefined;
+  }
   for (const section of Array.isArray(usage.details) ? usage.details : []) {
     for (const row of Array.isArray(record(section)?.rows) ? record(section)!.rows as unknown[] : []) {
       const cells = record(row);
       if (typeof cells?.label !== "string" || !/reset credits/i.test(cells.label)) continue;
-      const count = typeof cells.value === "string" ? /^(\d+) available/.exec(cells.value)?.[1] : undefined;
-      if (count !== undefined) return Number(count);
+      const count = typeof cells.value === "string" ? Number(/^(\d+) available/.exec(cells.value)?.[1] ?? 0) : 0;
+      if (count < 1) continue;
+      const expiry = typeof cells.secondaryValue === "string" ? parseExpiry(cells.secondaryValue, measuredAt) : undefined;
+      return { count, nextExpiresAt: expiry };
     }
   }
   return undefined;
@@ -80,7 +103,7 @@ function resetCreditsOf(entry: Record<string, unknown>, usage: Record<string, un
  */
 export function normalizeCodexBar(payload: unknown, measuredAt: number): UsageSnapshot {
   const windows: UsageWindow[] = [];
-  const resetCredits: Record<string, number> = {};
+  const resetCredits: Record<string, ResetCredits> = {};
   for (const rawEntry of Array.isArray(payload) ? payload : []) {
     const entry = record(rawEntry);
     const usage = record(entry?.usage);
@@ -104,15 +127,15 @@ export function normalizeCodexBar(payload: unknown, measuredAt: number): UsageSn
     if (!providerWindows.length) continue;
     windows.push(...providerWindows);
 
-    const credits = resetCreditsOf(entry, usage);
+    const credits = resetCreditsOf(entry, usage, measuredAt);
     if (credits) resetCredits[provider] = credits;
   }
-  return { version: 6, measuredAt, windows, resetCredits };
+  return { version: 7, measuredAt, windows, resetCredits };
 }
 
 function isSnapshot(value: unknown): value is UsageSnapshot {
   const candidate = record(value);
-  return candidate?.version === 6
+  return candidate?.version === 7
     && finite(candidate.measuredAt) !== undefined
     && Array.isArray(candidate.windows)
     && candidate.windows.every(window => {
